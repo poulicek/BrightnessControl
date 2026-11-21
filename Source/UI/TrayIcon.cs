@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Windows.Forms;
+using BrightnessControl.Display;
 using BrightnessControl.Themes;
 using TrayToolkit.Helpers;
 using TrayToolkit.OS.Display;
@@ -37,6 +38,8 @@ namespace BrightnessControl.UI
         private Rectangle iconBoundsCache;
 
         private MenuItem themesButton;
+        private MenuItem hdrButton;
+        private int isSwitchingHdr;
         private int isApplyingTheme;
 
 
@@ -195,7 +198,10 @@ namespace BrightnessControl.UI
 
             // the themes share the section with About
             var about = items.FindIndex(i => i.Text.StartsWith("About"));
-            items.Insert(about < 0 ? items.Count : about, this.themesButton);
+            var index = about < 0 ? items.Count : about;
+            this.hdrButton = new MenuItem("HDR", this.onHdrClick) { Visible = false };
+            items.Insert(index, this.hdrButton);
+            items.Insert(index + 1, this.themesButton);
 
             return items;
         }
@@ -512,7 +518,39 @@ namespace BrightnessControl.UI
         private void onContextMenuPopup(object sender, EventArgs e)
         {
             this.refreshThemeButtons();
+            this.refreshHdrButton();
             this.refreshFromDisplay();
+        }
+
+        /// <summary>
+        /// Shows the HDR item only if a display supports it
+        /// </summary>
+        private void refreshHdrButton()
+        {
+            try
+            {
+                this.hdrButton.Visible = HdrController.IsSupported();
+                this.hdrButton.Checked = this.hdrButton.Visible && HdrController.IsEnabled();
+            }
+            catch { this.hdrButton.Visible = false; }
+        }
+
+        private void onHdrClick(object sender, EventArgs e)
+        {
+            // switching takes a moment (the displays blink), only one at a time
+            if (Interlocked.CompareExchange(ref this.isSwitchingHdr, 1, 0) != 0)
+                return;
+
+            var enable = !this.hdrButton.Checked;
+            ThreadingHelper.DoAsync(() =>
+            {
+                try
+                {
+                    if (!HdrController.SetEnabled(enable))
+                        BalloonTooltip.Show("Brightness Control", null, "HDR could not be switched.", 4000);
+                }
+                finally { Interlocked.Exchange(ref this.isSwitchingHdr, 0); }
+            });
         }
 
         private void onThemeClick(object sender, EventArgs e)
