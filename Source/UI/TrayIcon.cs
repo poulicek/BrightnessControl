@@ -20,6 +20,7 @@ namespace BrightnessControl.UI
         private const int ICON_BOUNDS_TTL = 1000;
         private const int HOVER_REFRESH_INTERVAL = 3000;
         private const string PREVIOUS_THEME_KEY = "PreviousTheme";
+        private const string LAST_THEME_KEY = "LastTheme";
 
         private int brightnessValue;
         private InputListener input = new InputListener();
@@ -432,21 +433,22 @@ namespace BrightnessControl.UI
             if (Interlocked.CompareExchange(ref this.isApplyingTheme, 1, 0) != 0)
                 return;
 
-            var replacedTheme = ThemeManager.GetCurrentThemePath();
+            // The app remembers its own choices instead of asking Windows what the current theme is: Windows reports
+            // the unsaved theme (or another file) as soon as anything is tweaked. Only the first switch has to ask.
+            var lastTheme = AppConfigHelper.Get(LAST_THEME_KEY);
+            var replacedTheme = File.Exists(lastTheme ?? string.Empty) ? lastTheme : ThemeManager.GetCurrentThemePath();
+
+            if (!string.IsNullOrEmpty(replacedTheme) && !ThemeManager.IsUnsaved(replacedTheme) && !ThemeManager.IsSame(replacedTheme, path))
+                AppConfigHelper.Set(PREVIOUS_THEME_KEY, replacedTheme);
+
+            AppConfigHelper.Set(LAST_THEME_KEY, path);
 
             ThreadingHelper.DoAsync(() =>
             {
                 try
                 {
                     if (!ThemeManager.Apply(path))
-                    {
                         BalloonTooltip.Show("Brightness Control", null, "The theme could not be applied.", 4000);
-                        return;
-                    }
-
-                    // the unsaved theme would be lost, so it can't be switched back to
-                    if (!string.IsNullOrEmpty(replacedTheme) && !ThemeManager.IsUnsaved(replacedTheme) && !ThemeManager.IsSame(replacedTheme, path))
-                        AppConfigHelper.Set(PREVIOUS_THEME_KEY, replacedTheme);
                 }
                 finally { Interlocked.Exchange(ref this.isApplyingTheme, 0); }
             });

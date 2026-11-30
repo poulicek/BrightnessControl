@@ -189,6 +189,15 @@ namespace BrightnessControl.Themes
 
             var knownWindows = new HashSet<IntPtr>(getSettingsWindows());
             var knownProcesses = getSettingsProcessIds();
+            var themeBefore = GetCurrentThemePath();
+
+            // the window gets hidden by the event of its showing, which is faster than looking for it
+            winEventCallback = (hook, eventType, hWnd, idObject, idChild, threadId, time) =>
+            {
+                if (idObject == OBJID_WINDOW && !knownWindows.Contains(hWnd) && isSettingsFrame(hWnd))
+                    ShowWindow(hWnd, SW_HIDE);
+            };
+            var eventHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, IntPtr.Zero, winEventCallback, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
             try
             {
@@ -196,22 +205,29 @@ namespace BrightnessControl.Themes
                 waitHidingNewWindows(THEMES_PAGE_TIME, knownWindows, null);
 
                 Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })?.Dispose();
-                waitHidingNewWindows(MAX_APPLY_TIME, knownWindows, () => IsSame(GetCurrentThemePath(), path));
+
+                // the registry may name another file than the applied one (e.g. the unsaved theme), so any change counts
+                waitHidingNewWindows(MAX_APPLY_TIME, knownWindows, () => !IsSame(GetCurrentThemePath(), themeBefore) || IsSame(GetCurrentThemePath(), path));
 
                 // letting Windows finish the job (wallpaper, colors) before the Settings are closed
                 waitHidingNewWindows(SETTLE_TIME, knownWindows, null);
             }
             finally
             {
+                if (eventHook != IntPtr.Zero)
+                    UnhookWinEvent(eventHook);
+
                 closeNewSettingsProcesses(knownProcesses);
             }
 
-            return IsSame(GetCurrentThemePath(), path);
+            var themeAfter = GetCurrentThemePath();
+            return IsSame(themeAfter, path) || !IsSame(themeAfter, themeBefore);
         }
 
 
         /// <summary>
-        /// Waits for the time (or till the condition is met), hiding the Settings window as soon as it shows up
+        /// Waits for the time (or till the condition is met), hiding the Settings window as soon as it shows up.
+        /// The window events of the hook are delivered to this thread by its message loop.
         /// </summary>
         private static void waitHidingNewWindows(int timeoutMs, HashSet<IntPtr> knownWindows, Func<bool> until)
         {
@@ -225,8 +241,22 @@ namespace BrightnessControl.Themes
                 if (until != null && until())
                     return;
 
-                Thread.Sleep(50);
+                MsgWaitForMultipleObjectsEx(0, IntPtr.Zero, 20, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+
+                Message msg;
+                while (PeekMessage(out msg, IntPtr.Zero, 0, 0, PM_REMOVE))
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessage(ref msg);
+                }
             }
+        }
+
+
+        private static bool isSettingsFrame(IntPtr hWnd)
+        {
+            var className = new StringBuilder(64);
+            return GetClassName(hWnd, className, className.Capacity) > 0 && className.ToString() == "ApplicationFrameWindow";
         }
 
 
@@ -281,6 +311,50 @@ namespace BrightnessControl.Themes
         #region Interop
 
         private const int SW_HIDE = 0;
+
+        private const uint EVENT_OBJECT_CREATE = 0x8000;
+        private const uint EVENT_OBJECT_SHOW = 0x8002;
+        private const uint WINEVENT_OUTOFCONTEXT = 0;
+        private const uint WINEVENT_SKIPOWNPROCESS = 2;
+        private const int OBJID_WINDOW = 0;
+        private const uint QS_ALLINPUT = 0x04FF;
+        private const uint MWMO_INPUTAVAILABLE = 0x0004;
+        private const uint PM_REMOVE = 1;
+
+        private delegate void WinEventProc(IntPtr hWinEventHook, uint eventType, IntPtr hWnd, int idObject, int idChild, uint idEventThread, uint dwmsEventTime);
+
+        // kept in a field so that the garbage collector doesn't take it while Windows calls it
+        private static WinEventProc winEventCallback;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Message
+        {
+            public IntPtr hWnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public int ptX;
+            public int ptY;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventProc lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        [DllImport("user32.dll")]
+        private static extern uint MsgWaitForMultipleObjectsEx(uint nCount, IntPtr pHandles, uint dwMilliseconds, uint dwWakeMask, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool PeekMessage(out Message lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        [DllImport("user32.dll")]
+        private static extern bool TranslateMessage(ref Message lpMsg);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr DispatchMessage(ref Message lpMsg);
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
