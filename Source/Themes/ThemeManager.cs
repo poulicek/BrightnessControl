@@ -281,11 +281,31 @@ namespace BrightnessControl.Themes
         }
 
 
+        /// <summary>
+        /// Returns the Settings processes which the user is looking at (own a visible window). The idle Settings process
+        /// Windows keeps in the background is not among them, so it gets closed as well.
+        /// </summary>
         private static HashSet<int> getSettingsProcessIds()
         {
-            var processes = Process.GetProcessesByName("SystemSettings");
-            try { return new HashSet<int>(processes.Select(p => p.Id)); }
-            finally { foreach (var p in processes) p.Dispose(); }
+            var settings = Process.GetProcessesByName("SystemSettings");
+            var ids = new HashSet<int>();
+            try
+            {
+                var settingsIds = new HashSet<int>(settings.Select(p => p.Id));
+                foreach (var frame in getSettingsWindows())
+                    EnumChildWindows(frame, (child, lParam) =>
+                    {
+                        uint pid;
+                        GetWindowThreadProcessId(child, out pid);
+                        if (settingsIds.Contains((int)pid))
+                            ids.Add((int)pid);
+
+                        return true;
+                    }, IntPtr.Zero);
+
+                return ids;
+            }
+            finally { foreach (var p in settings) p.Dispose(); }
         }
 
 
@@ -360,6 +380,12 @@ namespace BrightnessControl.Themes
 
         [DllImport("user32.dll")]
         private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
