@@ -23,6 +23,7 @@ namespace BrightnessControl.UI
         private const int HOVER_REFRESH_INTERVAL = 3000;
         private const string PREVIOUS_THEME_KEY = "PreviousTheme";
         private const string LAST_THEME_KEY = "LastTheme";
+        private const string LID_OPEN_KEY = "PcScreenOnlyOnLidOpen";
 
         private int brightnessValue;
         private InputListener input = new InputListener();
@@ -38,11 +39,20 @@ namespace BrightnessControl.UI
         // restoring the brightness the monitor forgets when it wakes up
         private const int RESTORE_ATTEMPTS = 10;
         private const int RESTORE_DELAY = 1000;
+        private const int FAST_RESTORE_DELAY = 100;
+        private const int FAST_RESTORE_PERIOD = 5000;
         private int levelBeforeSleep = -1;
         private int wakeCounter;
         private int userChanges;
         private int isSleeping;
         private IntPtr powerNotification;
+
+        // switching to "PC screen only" when the lid opens
+        private const int PROJECTION_ATTEMPTS = 6;
+        private const int PROJECTION_DELAY = 1000;
+        private volatile bool isLidClosed;
+        private int lidCounter;
+        private IntPtr lidNotification;
 
         private int lastRefreshTick;
         private int iconBoundsTick;
@@ -109,6 +119,8 @@ namespace BrightnessControl.UI
                 SystemEvents.PowerModeChanged -= this.onPowerModeChanged;
                 if (this.powerNotification != IntPtr.Zero)
                     UnregisterPowerSettingNotification(this.powerNotification);
+                if (this.lidNotification != IntPtr.Zero)
+                    UnregisterPowerSettingNotification(this.lidNotification);
 
                 this.brightness?.Dispose();
                 this.input.Dispose();
@@ -220,6 +232,13 @@ namespace BrightnessControl.UI
             // the Store package starts with Windows by its manifest, so the option is offered only to the portable build
             items.AddRange(base.getContextMenuItems());
 
+            // only laptops have a lid to open
+            if (ProjectionController.HasLid())
+            {
+                var lidButton = new MenuItem("Switch to laptop screen when lid opens", this.onLidOptionClick) { Checked = AppConfigHelper.Get(LID_OPEN_KEY, false) };
+                items.Insert(Math.Max(0, items.FindIndex(i => i.Text.StartsWith("About"))), lidButton);
+            }
+
             // the themes share the section with About
             var about = items.FindIndex(i => i.Text.StartsWith("About"));
             var index = about < 0 ? items.Count : about;
@@ -257,6 +276,7 @@ namespace BrightnessControl.UI
         private const int WM_POWERBROADCAST = 0x218;
         private const int PBT_POWERSETTINGCHANGE = 0x8013;
         private static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47");
+        private static readonly Guid GUID_LIDSWITCH_STATE_CHANGE = new Guid("ba3e0f4d-b817-4094-a2d1-d56379e6a0f3");
 
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         private struct PowerBroadcastSetting
@@ -274,7 +294,7 @@ namespace BrightnessControl.UI
 
 
         /// <summary>
-        /// Starts listening to the display being switched off/on and to the system sleeping/resuming
+        /// Starts listening to the display being switched off/on, to the lid and to the system sleeping/resuming
         /// </summary>
         private void listenToPowerChanges()
         {
@@ -282,6 +302,9 @@ namespace BrightnessControl.UI
 
             var guid = GUID_CONSOLE_DISPLAY_STATE;
             this.powerNotification = RegisterPowerSettingNotification(this.Handle, ref guid, 0);
+
+            guid = GUID_LIDSWITCH_STATE_CHANGE;
+            this.lidNotification = RegisterPowerSettingNotification(this.Handle, ref guid, 0);
         }
 
 
@@ -298,6 +321,8 @@ namespace BrightnessControl.UI
                     else if (setting.Data == 1)
                         this.restoreBrightnessAfterWake();
                 }
+                else if (setting.PowerSetting == GUID_LIDSWITCH_STATE_CHANGE)
+                    this.onLidChanged(setting.Data == 0);
             }
 
             base.WndProc(ref m);
@@ -347,15 +372,33 @@ namespace BrightnessControl.UI
             lock (this.applySync)
                 userChangesAtStart = this.userChanges;
 
-            // the monitor may need a few seconds to answer, and it may reset the level again after it did
+            // The monitor may need a few seconds to answer, and it may reset the level again after it did.
+            // With the lid closed all the attempts are used: until the monitor takes over, the level still comes from the laptop screen.
             var matches = 0;
-            for (int attempt = 0; attempt < RESTORE_ATTEMPTS && level >= 0 && matches < 2; attempt++)
+            var attempt = 0;
+            var startTick = Environment.TickCount;
+            while (attempt < RESTORE_ATTEMPTS && level >= 0)
             {
-                Thread.Sleep(attempt == 0 ? RESTORE_DELAY / 2 : RESTORE_DELAY);
+                // the monitor is watched closely at first, so its own brightness is seen as briefly as possible
+                if (Environment.TickCount - startTick < FAST_RESTORE_PERIOD)
+                    Thread.Sleep(FAST_RESTORE_DELAY);
+                else if (matches < 2 || this.isLidClosed)
+                {
+                    Thread.Sleep(RESTORE_DELAY);
+                    attempt++;
+                }
+                else
+                    break;
 
                 lock (this.applySync)
+                {
                     if (wake != this.wakeCounter || this.userChanges != userChangesAtStart)
                         return;
+
+                    // reading would collide with the level being written
+                    if (this.isApplying)
+                        continue;
+                }
 
                 if (!this.brightness.Refresh())
                     continue;
@@ -374,6 +417,68 @@ namespace BrightnessControl.UI
             if (wake == this.wakeCounter)
                 this.refreshFromDisplay();
             this.updateLook();
+        }
+
+
+        /// <summary>
+        /// Called when the lid closes or opens, and once with the current state when the listening starts
+        /// </summary>
+        private void onLidChanged(bool isClosed)
+        {
+            var hasOpened = this.isLidClosed && !isClosed;
+            var hasClosed = !this.isLidClosed && isClosed;
+            this.isLidClosed = isClosed;
+
+            // stops the switching which may still be running
+            var change = Interlocked.Increment(ref this.lidCounter);
+
+            // the first call only reports the state the app started in
+            if (hasClosed && change > 1)
+                this.keepBrightnessAfterLidClose();
+
+            if (hasOpened && AppConfigHelper.Get(LID_OPEN_KEY, false))
+                ThreadingHelper.DoAsync(() => this.switchToPcScreen(change));
+        }
+
+
+        /// <summary>
+        /// The monitor taking over from the laptop screen wakes up with its own brightness, so the level the user had is set again
+        /// </summary>
+        private void keepBrightnessAfterLidClose()
+        {
+            // the level is restored when the display wakes up
+            if (this.isSleeping != 0 || this.brightness == null || !this.brightness.IsValueKnown)
+                return;
+
+            var level = this.getTargetBrightness();
+            var wake = Interlocked.Increment(ref this.wakeCounter);
+            ThreadingHelper.DoAsync(() => this.restoreBrightness(wake, level));
+        }
+
+
+        /// <summary>
+        /// Windows brings back its own projection mode after the lid opens and the laptop screen may not be ready yet,
+        /// so the mode is checked until it stays
+        /// </summary>
+        private void switchToPcScreen(int change)
+        {
+            var matches = 0;
+            for (int attempt = 0; attempt < PROJECTION_ATTEMPTS && matches < 2; attempt++)
+            {
+                Thread.Sleep(PROJECTION_DELAY);
+
+                if (change != this.lidCounter)
+                    return;
+
+                if (ProjectionController.IsPcScreenOnly())
+                {
+                    matches++;
+                    continue;
+                }
+
+                matches = 0;
+                ProjectionController.SetPcScreenOnly();
+            }
         }
 
         #endregion
@@ -705,6 +810,13 @@ namespace BrightnessControl.UI
                 }
                 finally { Interlocked.Exchange(ref this.isSwitchingHdr, 0); }
             });
+        }
+
+        private void onLidOptionClick(object sender, EventArgs e)
+        {
+            var btn = (MenuItem)sender;
+            btn.Checked = !btn.Checked;
+            AppConfigHelper.Set(LID_OPEN_KEY, btn.Checked);
         }
 
         private void onThemeClick(object sender, EventArgs e)
