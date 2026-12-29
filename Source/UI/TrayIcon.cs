@@ -4,8 +4,10 @@ using System.Deployment.Application;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using BrightnessControl.Display;
 using BrightnessControl.Themes;
 using TrayToolkit.Helpers;
@@ -33,6 +35,15 @@ namespace BrightnessControl.UI
         private int? writingLevel;
         private bool isApplying;
 
+        // restoring the brightness the monitor forgets when it wakes up
+        private const int RESTORE_ATTEMPTS = 10;
+        private const int RESTORE_DELAY = 1000;
+        private int levelBeforeSleep = -1;
+        private int wakeCounter;
+        private int userChanges;
+        private int isSleeping;
+        private IntPtr powerNotification;
+
         private int lastRefreshTick;
         private int iconBoundsTick;
         private bool iconBoundsKnown;
@@ -55,7 +66,13 @@ namespace BrightnessControl.UI
         {
             this.brightness = new DisplayController();
             this.brightness.BrightnessChanged += this.onBrightnessChanged;
-            this.brightnessValue = this.brightness.CurrentValue;
+
+            // reading the display takes ~100 ms, so the icon appears first and gets its level when it is known
+            ThreadingHelper.DoAsync(() =>
+            {
+                this.brightness.Initialize();
+                this.updateLook();
+            });
 
             this.input.MouseWheel += this.onMouseWheel;
 
@@ -66,6 +83,8 @@ namespace BrightnessControl.UI
             // the value is cached, so it gets refreshed when the user shows interest in it
             this.trayIcon.MouseMove += this.onTrayIconHover;
             this.trayIcon.ContextMenu.Popup += this.onContextMenuPopup;
+
+            this.listenToPowerChanges();
 
             // The following code doesn't work realiably. After publishing to store, the app shows the tooltip with every launch.
             //
@@ -87,6 +106,10 @@ namespace BrightnessControl.UI
         {
             if (isDisposing)
             {
+                SystemEvents.PowerModeChanged -= this.onPowerModeChanged;
+                if (this.powerNotification != IntPtr.Zero)
+                    UnregisterPowerSettingNotification(this.powerNotification);
+
                 this.brightness?.Dispose();
                 this.input.Dispose();
             }
@@ -229,6 +252,132 @@ namespace BrightnessControl.UI
 
         #endregion
 
+        #region Power
+
+        private const int WM_POWERBROADCAST = 0x218;
+        private const int PBT_POWERSETTINGCHANGE = 0x8013;
+        private static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47");
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PowerBroadcastSetting
+        {
+            public Guid PowerSetting;
+            public uint DataLength;
+            public int Data;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, int flags);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+
+        /// <summary>
+        /// Starts listening to the display being switched off/on and to the system sleeping/resuming
+        /// </summary>
+        private void listenToPowerChanges()
+        {
+            SystemEvents.PowerModeChanged += this.onPowerModeChanged;
+
+            var guid = GUID_CONSOLE_DISPLAY_STATE;
+            this.powerNotification = RegisterPowerSettingNotification(this.Handle, ref guid, 0);
+        }
+
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_POWERBROADCAST && m.WParam.ToInt32() == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
+            {
+                var setting = (PowerBroadcastSetting)Marshal.PtrToStructure(m.LParam, typeof(PowerBroadcastSetting));
+                if (setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE)
+                {
+                    // 0 = off, 1 = on, 2 = dimmed
+                    if (setting.Data == 0)
+                        this.rememberBrightness();
+                    else if (setting.Data == 1)
+                        this.restoreBrightnessAfterWake();
+                }
+            }
+
+            base.WndProc(ref m);
+        }
+
+
+        private void onPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Suspend)
+                this.rememberBrightness();
+            else if (e.Mode == PowerModes.Resume)
+                this.restoreBrightnessAfterWake();
+        }
+
+
+        /// <summary>
+        /// Remembers the brightness the user had before the display went off
+        /// </summary>
+        private void rememberBrightness()
+        {
+            // the display and the system go to sleep one after another, and the first one counts
+            if (Interlocked.CompareExchange(ref this.isSleeping, 1, 0) != 0)
+                return;
+
+            this.levelBeforeSleep = this.brightness != null && this.brightness.IsValueKnown ? this.getTargetBrightness() : -1;
+        }
+
+
+        /// <summary>
+        /// Monitors tend to reset their brightness when they wake up (not even telling anybody),
+        /// so the level the user had is set again once they respond
+        /// </summary>
+        private void restoreBrightnessAfterWake()
+        {
+            if (Interlocked.CompareExchange(ref this.isSleeping, 0, 1) != 1)
+                return;
+
+            var level = this.levelBeforeSleep;
+            var wake = Interlocked.Increment(ref this.wakeCounter);
+            ThreadingHelper.DoAsync(() => this.restoreBrightness(wake, level));
+        }
+
+
+        private void restoreBrightness(int wake, int level)
+        {
+            int userChangesAtStart;
+            lock (this.applySync)
+                userChangesAtStart = this.userChanges;
+
+            // the monitor may need a few seconds to answer, and it may reset the level again after it did
+            var matches = 0;
+            for (int attempt = 0; attempt < RESTORE_ATTEMPTS && level >= 0 && matches < 2; attempt++)
+            {
+                Thread.Sleep(attempt == 0 ? RESTORE_DELAY / 2 : RESTORE_DELAY);
+
+                lock (this.applySync)
+                    if (wake != this.wakeCounter || this.userChanges != userChangesAtStart)
+                        return;
+
+                if (!this.brightness.Refresh())
+                    continue;
+
+                if (this.brightness.CurrentValue == level)
+                {
+                    matches++;
+                    continue;
+                }
+
+                matches = 0;
+                this.setBrightness(level, false);
+            }
+
+            Thread.Sleep(RESTORE_DELAY);
+            if (wake == this.wakeCounter)
+                this.refreshFromDisplay();
+            this.updateLook();
+        }
+
+        #endregion
+
         #region Actions
 
         /// <summary>
@@ -244,9 +393,9 @@ namespace BrightnessControl.UI
         /// <summary>
         /// Requests the brightness level. The display is updated asynchronously.
         /// </summary>
-        private void setBrightness(int level)
+        private void setBrightness(int level, bool isUserChange = true)
         {
-            this.requestBrightness(basis => level);
+            this.requestBrightness(basis => level, isUserChange);
         }
 
 
@@ -266,10 +415,13 @@ namespace BrightnessControl.UI
         /// <summary>
         /// Stores the requested level and makes sure a worker is applying it
         /// </summary>
-        private void requestBrightness(Func<int, int> calculateLevel)
+        private void requestBrightness(Func<int, int> calculateLevel, bool isUserChange = true)
         {
             lock (this.applySync)
             {
+                if (isUserChange)
+                    this.userChanges++;
+
                 var basis = this.pendingLevel ?? this.writingLevel ?? this.brightness.CurrentValue;
                 this.pendingLevel = Math.Max(0, Math.Min(100, calculateLevel(basis)));
 

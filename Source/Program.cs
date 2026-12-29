@@ -1,5 +1,7 @@
 ﻿using System;
+using System.IO;
 using System.Reflection;
+using System.Runtime;
 using System.Threading;
 using System.Windows.Forms;
 using BrightnessControl.UI;
@@ -19,7 +21,25 @@ namespace BrightnessControl
             if (!mutex.WaitOne(0, false))
                 return;
 
+            enableMulticoreJit();
             Application.Run(new TrayIcon());
+        }
+
+
+        /// <summary>
+        /// Lets the runtime remember what it compiled at the startup and compile it in the background next time
+        /// </summary>
+        private static void enableMulticoreJit()
+        {
+            try
+            {
+                var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BrightnessControl");
+                Directory.CreateDirectory(folder);
+
+                ProfileOptimization.SetProfileRoot(folder);
+                ProfileOptimization.StartProfile("Startup.profile");
+            }
+            catch { }
         }
     }
 }
