@@ -1,0 +1,94 @@
+# Submits a release to the Microsoft Store. It packs the very same files which were released as the portable version.
+#  - promoting a pre-release ("Set as the latest release") submits it automatically once the repository variable
+#    STORE_PUBLISH is 'true'
+#  - running the workflow by hand submits the given release, as a draft unless told otherwise
+# Without the secrets the package is only built and attached to the run.
+name: Store
+
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to submit (e.g. v1.5)
+        required: true
+      draft:
+        description: Only create a draft in Partner Center
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# two submissions of one app can't be in progress at once
+concurrency: store
+
+env:
+  PRODUCT_ID: 9PPSVWJ4Z4QZ
+
+jobs:
+  store:
+    if: github.event_name == 'workflow_dispatch' || vars.STORE_PUBLISH == 'true'
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:TAG --pattern 'BrightnessControl.zip*' --dir out
+          if ($LASTEXITCODE -ne 0) { throw "release $env:TAG can't be downloaded" }
+          $expected = (Get-Content out/BrightnessControl.zip.sha256 -Raw).Trim().Split(' ')[0]
+          if ((Get-FileHash out/BrightnessControl.zip).Hash -ne $expected) { throw "the checksum doesn't match" }
+          Expand-Archive out/BrightnessControl.zip out/app
+
+      - name: Build package
+        shell: pwsh
+        run: ./Package/build-store-package.ps1 -AppFolder out/app -Output out/BrightnessControl.msixbundle
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store-package
+          path: out/BrightnessControl.msixbundle
+
+      - name: Check prerequisites
+        id: check
+        shell: pwsh
+        env:
+          CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
+        run: |
+          if (!$env:CLIENT_SECRET) {
+            if ($env:GITHUB_EVENT_NAME -eq 'release') { throw 'the Store secrets are not set' }
+            '::warning::The Store secrets are not set, the package was only built.'
+            exit 0
+          }
+          # version 1.4 saves the settings to its own folder, which is read-only when installed from the Store
+          $version = [Reflection.AssemblyName]::GetAssemblyName("$PWD/out/app/BrightnessControl.exe").Version
+          if ($version -lt [version]'1.4.1') { throw "version $version doesn't work when installed from the Store" }
+          'submit=true' >> $env:GITHUB_OUTPUT
+
+      - uses: microsoft/microsoft-store-apppublisher@v1.4
+        if: steps.check.outputs.submit == 'true'
+
+      - name: Submit
+        if: steps.check.outputs.submit == 'true'
+        shell: pwsh
+        env:
+          TENANT_ID: ${{ secrets.STORE_TENANT_ID }}
+          SELLER_ID: ${{ secrets.STORE_SELLER_ID }}
+          CLIENT_ID: ${{ secrets.STORE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
+          DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+        run: |
+          msstore reconfigure --tenantId $env:TENANT_ID --sellerId $env:SELLER_ID --clientId $env:CLIENT_ID --clientSecret $env:CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) { throw 'signing in to Partner Center failed' }
+
+          $options = @('--appId', $env:PRODUCT_ID, '--replacePackages')
+          if ($env:DRAFT -eq 'true') { $options += '--noCommit' }
+          msstore publish "$PWD/out/BrightnessControl.msixbundle" @options
+          if ($LASTEXITCODE -ne 0) { throw 'the submission failed' }
