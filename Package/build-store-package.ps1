@@ -65,5 +65,6 @@ $xml.Save($config)
 Invoke-SdkTool makepri.exe new /pr $layout /cf $config /mn (Join-Path $layout 'AppxManifest.xml') /of (Join-Path $layout 'resources.pri') /o
 
 # the app has been published as a bundle, the Store doesn't accept a plain package any more
-Invoke-SdkTool makeappx.exe pack /d $layout /p (Join-Path $bundle 'BrightnessControl.msix') /o
+# (.msix inside the bundle is refused for the oldest supported Windows)
+Invoke-SdkTool makeappx.exe pack /d $layout /p (Join-Path $bundle 'BrightnessControl.appx') /o
 Invoke-SdkTool makeappx.exe bundle /d $bundle /bv $version /p $Output /o
