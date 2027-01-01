@@ -1,0 +1,57 @@
+# Pushing a version tag (v1.4) builds the portable app and publishes it as a PRE-release. Installed copies only update
+# to the release marked "Latest" - promote a tested pre-release on GitHub ("Set as the latest release") to ship it.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: BrightnessControl
+
+      # the project references the toolkit in the folder next to it
+      - uses: actions/checkout@v5
+        with:
+          repository: poulicek/TrayToolkit
+          path: TrayToolkit
+          ref: perf-fixes-net48   # version 1.4 needs it, switch to master once it is merged there
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build
+        shell: pwsh
+        run: |
+          Remove-Item BrightnessControl/Build/*
+          msbuild BrightnessControl/Source/BrightnessControl.csproj /p:Configuration=Release /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+
+      # a tag newer than the version inside the exe would make the installed copies update over and over
+      - name: Check version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $tag = [version]$env:TAG.TrimStart('v')
+          $exe = [Reflection.AssemblyName]::GetAssemblyName("$PWD/BrightnessControl/Build/BrightnessControl.exe").Version
+          if ($tag.Major -ne $exe.Major -or $tag.Minor -ne $exe.Minor -or [Math]::Max($tag.Build, 0) -ne $exe.Build) {
+            throw "tag $env:TAG doesn't match the version in AssemblyInfo.cs ($exe)"
+          }
+
+      - name: Publish pre-release
+        shell: pwsh
+        working-directory: BrightnessControl
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          Compress-Archive -Path Build/BrightnessControl.exe, Build/TrayToolkit.dll -DestinationPath BrightnessControl.zip
+          "$((Get-FileHash BrightnessControl.zip -Algorithm SHA256).Hash.ToLower())  BrightnessControl.zip" | Out-File -Encoding ascii BrightnessControl.zip.sha256
+          gh release create $env:TAG BrightnessControl.zip BrightnessControl.zip.sha256 --prerelease --generate-notes --title "BrightnessControl $env:TAG"

@@ -16,13 +16,30 @@ namespace BrightnessControl
         /// The main entry point for the application.
         /// </summary>
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
-            if (!mutex.WaitOne(0, false))
+            var isAfterUpdate = args.Length > 0 && args[0] == Updater.AFTER_UPDATE_ARG;
+            if (isAfterUpdate)
+                Updater.WaitForPreviousVersion(args);
+
+            if (!acquireMutex())
                 return;
 
             enableMulticoreJit();
-            Application.Run(new TrayIcon());
+            if (Updater.IsSupported)
+                Updater.CleanUp();
+
+            Application.Run(new TrayIcon(isAfterUpdate));
+        }
+
+
+        /// <summary>
+        /// Returns false if the app is already running
+        /// </summary>
+        private static bool acquireMutex()
+        {
+            try { return mutex.WaitOne(0, false); }
+            catch (AbandonedMutexException) { return true; } // the replaced version ended while this one was waiting for it
         }
 
 

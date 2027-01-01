@@ -24,6 +24,7 @@ namespace BrightnessControl.UI
         private const string PREVIOUS_THEME_KEY = "PreviousTheme";
         private const string LAST_THEME_KEY = "LastTheme";
         private const string LID_OPEN_KEY = "PcScreenOnlyOnLidOpen";
+        private const string AUTO_UPDATE_KEY = "AutoUpdate";
 
         private int brightnessValue;
         private InputListener input = new InputListener();
@@ -45,6 +46,7 @@ namespace BrightnessControl.UI
         private int wakeCounter;
         private int userChanges;
         private int isSleeping;
+        private int restoresRunning;
         private IntPtr powerNotification;
 
         // switching to "PC screen only" when the lid opens
@@ -64,10 +66,14 @@ namespace BrightnessControl.UI
         private int isSwitchingHdr;
         private int isApplyingTheme;
 
+        // the portable build only
+        private Updater updater;
+        private readonly bool isAfterUpdate;
 
-        public TrayIcon() : base("Brightness Control", "https://github.com/poulicek/BrightnessControl")
+
+        public TrayIcon(bool isAfterUpdate = false) : base("Brightness Control", "https://github.com/poulicek/BrightnessControl")
         {
-
+            this.isAfterUpdate = isAfterUpdate;
         }
 
         #region UI
@@ -95,6 +101,7 @@ namespace BrightnessControl.UI
             this.trayIcon.ContextMenu.Popup += this.onContextMenuPopup;
 
             this.listenToPowerChanges();
+            this.startUpdater();
 
             // The following code doesn't work realiably. After publishing to store, the app shows the tooltip with every launch.
             //
@@ -122,6 +129,7 @@ namespace BrightnessControl.UI
                 if (this.lidNotification != IntPtr.Zero)
                     UnregisterPowerSettingNotification(this.lidNotification);
 
+                this.updater?.Dispose();
                 this.brightness?.Dispose();
                 this.input.Dispose();
             }
@@ -246,6 +254,12 @@ namespace BrightnessControl.UI
             items.Insert(index, this.hdrButton);
             items.Insert(index + 1, this.themesButton);
 
+            if (Updater.IsSupported)
+            {
+                items.Insert(index + 2, new MenuItem("Install updates automatically", this.onAutoUpdateClick) { Checked = AppConfigHelper.Get(AUTO_UPDATE_KEY, true) });
+                items.Insert(index + 3, new MenuItem($"Check for updates (version {Updater.CurrentVersion})", this.onCheckUpdatesClick));
+            }
+
             return items;
         }
 
@@ -362,7 +376,18 @@ namespace BrightnessControl.UI
 
             var level = this.levelBeforeSleep;
             var wake = Interlocked.Increment(ref this.wakeCounter);
-            ThreadingHelper.DoAsync(() => this.restoreBrightness(wake, level));
+            this.startRestoring(wake, level);
+        }
+
+
+        private void startRestoring(int wake, int level)
+        {
+            Interlocked.Increment(ref this.restoresRunning);
+            ThreadingHelper.DoAsync(() =>
+            {
+                try { this.restoreBrightness(wake, level); }
+                finally { Interlocked.Decrement(ref this.restoresRunning); }
+            });
         }
 
 
@@ -452,7 +477,7 @@ namespace BrightnessControl.UI
 
             var level = this.getTargetBrightness();
             var wake = Interlocked.Increment(ref this.wakeCounter);
-            ThreadingHelper.DoAsync(() => this.restoreBrightness(wake, level));
+            this.startRestoring(wake, level);
         }
 
 
@@ -479,6 +504,39 @@ namespace BrightnessControl.UI
                 matches = 0;
                 ProjectionController.SetPcScreenOnly();
             }
+        }
+
+        #endregion
+
+        #region Updates
+
+        /// <summary>
+        /// Starts looking for new versions
+        /// </summary>
+        private void startUpdater()
+        {
+            if (!Updater.IsSupported)
+                return;
+
+            // a restart would forget the brightness which is to be restored when the display wakes up
+            this.updater = new Updater(AppConfigHelper.Get(AUTO_UPDATE_KEY, true), () => this.isSleeping == 0 && this.restoresRunning == 0);
+            this.updater.Notified += message => BalloonTooltip.Show("Brightness Control", null, message, 5000);
+            this.updater.RestartRequested += () => this.BeginInvoke((Action)this.restartAfterUpdate);
+
+            if (this.isAfterUpdate)
+                this.BeginInvoke((Action)(() => BalloonTooltip.Show("Brightness Control", null, $"Updated to version {Updater.CurrentVersion}.", 5000)));
+        }
+
+
+        /// <summary>
+        /// Lets the new version take over
+        /// </summary>
+        private void restartAfterUpdate()
+        {
+            try { Updater.StartNewVersion(); }
+            catch { return; } // the new version starts next time
+
+            Application.Exit();
         }
 
         #endregion
@@ -817,6 +875,19 @@ namespace BrightnessControl.UI
             var btn = (MenuItem)sender;
             btn.Checked = !btn.Checked;
             AppConfigHelper.Set(LID_OPEN_KEY, btn.Checked);
+        }
+
+        private void onAutoUpdateClick(object sender, EventArgs e)
+        {
+            var btn = (MenuItem)sender;
+            btn.Checked = !btn.Checked;
+            this.updater.Enabled = btn.Checked;
+            AppConfigHelper.Set(AUTO_UPDATE_KEY, btn.Checked);
+        }
+
+        private void onCheckUpdatesClick(object sender, EventArgs e)
+        {
+            this.updater.Check(true);
         }
 
         private void onThemeClick(object sender, EventArgs e)
